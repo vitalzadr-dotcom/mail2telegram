@@ -142,6 +142,8 @@ export interface Environment {
      * always see a string; an empty value means "not discovered yet".
      */
     DOMAIN: string;
+    /** Mail domain the /new command generates addresses on, e.g. `example.org`. */
+    MAIL_DOMAIN?: string;
     FORWARD_LIST: string;
     BLOCK_LIST: string;
     WHITE_LIST: string;

@@ -11,6 +11,7 @@ import {
     renderEmailSummaryMode,
     replyToEmail,
 } from '../mail';
+import { handleAddressCommand } from './addresses';
 import { createTelegramBotAPI } from './api';
 
 type TelegramMessageHandler = (message: Telegram.Message) => Promise<Response>;
@@ -189,7 +190,13 @@ async function telegramCommandHandler(message: Telegram.Message, env: Environmen
         logTelegram('message.ignored', { chatId: message.chat.id, messageId: message.message_id });
         return;
     }
-    const command = text.split(' ')[0].substring(1);
+    // In groups Telegram appends the bot name: `/new@teamrelaymail_bot label`.
+    const [head, ...rest] = text.split(' ');
+    const command = head.substring(1).split('@')[0].toLowerCase();
+    if (await handleAddressCommand(env, message, command, rest.join(' '))) {
+        logTelegram('command.address', { command, chatId: message.chat.id, messageId: message.message_id });
+        return;
+    }
     if (command === 'start') {
         logTelegram('command.start', { chatId: message.chat.id, messageId: message.message_id });
     } else {

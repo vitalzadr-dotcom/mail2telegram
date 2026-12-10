@@ -9,6 +9,7 @@ import { warnIfSchemaOutdated } from '../db/schema';
 import { loadDiscoveredDomain, loadSettings } from '../db/settings';
 import { hydrateEmail, isMessageBlock, parseEmail, renderEmailListMode } from '../mail';
 import { createTelegramBotAPI } from '../telegram';
+import { isDisabledGeneratedAddress } from '../telegram/addresses';
 
 const BODY_INLINE_LIMIT = 900 * 1024;
 
@@ -281,6 +282,13 @@ export async function emailHandler(
     // once per isolate instead of only surfacing raw SQLITE_ERRORs.
     await warnIfSchemaOutdated(env.DB);
     const settings = await loadSettings(env);
+
+    // Generated addresses switched off with /off bounce instead of delivering.
+    if (await isDisabledGeneratedAddress(env, message.to)) {
+        message.setReject('Address disabled');
+        return;
+    }
+
     const isBlock = await isMessageBlock(message, env);
 
     // Reject the email. Done before identity resolution so a rejected message
