@@ -56,7 +56,9 @@ export const REQUIRED_SCHEMA: Record<string, TableRequirement> = {
         primaryKey: ['chat_id', 'telegram_message_id'],
     },
     telegram_starts: { columns: ['chat_id', 'created_at'] },
-    generated_addresses: { columns: ['address', 'label', 'created_by', 'chat_id', 'disabled', 'created_at'] },
+    generated_addresses: {
+        columns: ['address', 'label', 'created_by', 'owner_id', 'chat_id', 'disabled', 'created_at'],
+    },
 };
 
 /**

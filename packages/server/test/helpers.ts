@@ -89,6 +89,7 @@ export async function resetStorage(): Promise<void> {
         'emails',
         'addresses',
         'settings',
+        'generated_addresses',
     ]) {
         await bindings.DB.prepare(`DELETE FROM ${table}`).run();
     }

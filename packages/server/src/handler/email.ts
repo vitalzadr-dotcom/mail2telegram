@@ -9,7 +9,8 @@ import { warnIfSchemaOutdated } from '../db/schema';
 import { loadDiscoveredDomain, loadSettings } from '../db/settings';
 import { hydrateEmail, isMessageBlock, parseEmail, renderEmailListMode } from '../mail';
 import { createTelegramBotAPI } from '../telegram';
-import { isDisabledGeneratedAddress } from '../telegram/addresses';
+import { domainRecipients, isDisabledGeneratedAddress, ownersOf } from '../telegram/addresses';
+import { isStaff } from '../telegram/roles';
 
 const BODY_INLINE_LIMIT = 900 * 1024;
 
@@ -231,17 +232,27 @@ export async function sendMailToTelegram(mail: EmailRecord, env: Environment): P
     const settings = await loadSettings(env);
     const hydrated = await hydrateEmail(mail, env.BUCKET);
     const api = createTelegramBotAPI(TELEGRAM_TOKEN);
-    const chats = TELEGRAM_ID.split(',')
+    const configured = TELEGRAM_ID.split(',')
         .map(item => item.trim())
         .filter(Boolean);
+    // Owners of the generated address get their own mail, but only while they
+    // are still on the team; admins (TELEGRAM_ID) get everything.
+    const owners: string[] = [];
+    for (const owner of await ownersOf(env, domainRecipients(env, mail.recipient))) {
+        if (!configured.includes(owner) && (await isStaff(env, owner))) {
+            owners.push(owner);
+        }
+    }
+    const chats = [...configured, ...owners];
     // Only numeric positive chat ids are private chats, which are the only
     // chats that accept a `web_app` button for the Open action. Group,
     // channel and @username destinations omit it rather than risk a send
-    // failure with an unsupported button.
+    // failure with an unsupported button. Staff chats omit it too: the Mini
+    // App shows every mail, so it is admin-only.
     const outcomes = await Promise.allSettled(
         chats.map(async (id): Promise<TelegramNotification> => {
             const req = await renderEmailListMode(hydrated, env, settings, {
-                chatType: /^\d+$/.test(id) ? 'private' : 'group',
+                chatType: /^\d+$/.test(id) && !owners.includes(id) ? 'private' : 'group',
             });
             const msg = await api.sendMessageWithReturns({
                 chat_id: id,

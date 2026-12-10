@@ -144,6 +144,8 @@ export interface Environment {
     DOMAIN: string;
     /** Mail domain the /new command generates addresses on, e.g. `example.org`. */
     MAIL_DOMAIN?: string;
+    /** Telegram chat whose members are staff: each sees only mail to their own addresses. */
+    STAFF_GROUP_ID?: string;
     FORWARD_LIST: string;
     BLOCK_LIST: string;
     WHITE_LIST: string;

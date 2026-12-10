@@ -11,8 +11,25 @@ import {
     renderEmailSummaryMode,
     replyToEmail,
 } from '../mail';
-import { handleAddressCommand } from './addresses';
+import { handleAddressCommand, isAddressCommand, userOwnsMail } from './addresses';
 import { createTelegramBotAPI } from './api';
+import { isAdmin, isStaff } from './roles';
+
+/** Help card for team members: no Mini App, only their own addresses. */
+async function sendStaffHelp(env: Environment, message: Telegram.Message): Promise<void> {
+    await createTelegramBotAPI(env.TELEGRAM_TOKEN).sendMessage({
+        chat_id: message.chat.id,
+        parse_mode: 'HTML',
+        text: [
+            'Вітаю! Тут ви отримуватимете листи на свої адреси.',
+            '',
+            '<code>/new</code> — нова адреса (можна з міткою: <code>/new facebook</code>)',
+            '<code>/list</code> — ваші адреси',
+            '<code>/off адреса</code> — вимкнути адресу',
+            '<code>/on адреса</code> — увімкнути знову',
+        ].join('\n'),
+    } as Telegram.SendMessageParams);
+}
 
 type TelegramMessageHandler = (message: Telegram.Message) => Promise<Response>;
 
@@ -173,6 +190,44 @@ async function telegramCommandHandler(message: Telegram.Message, env: Environmen
         hasText: !!message?.text,
         isReply: !!message?.reply_to_message,
     });
+    const text = message.text || '';
+    // In groups Telegram appends the bot name: `/new@teamrelaymail_bot label`.
+    const [head, ...rest] = text.split(' ');
+    const command = text.startsWith('/') ? head.substring(1).split('@')[0].toLowerCase() : '';
+
+    // The staff group only ever gets a pointer to the private chat: anything the
+    // bot posts there is visible to every member.
+    if (message.chat.type !== 'private' && isAddressCommand(command)) {
+        let botUsername: string | undefined;
+        try {
+            const me = (await createTelegramBotAPI(env.TELEGRAM_TOKEN).getMeWithReturns()) as {
+                result?: { username?: string };
+            };
+            botUsername = me.result?.username;
+        } catch {
+            botUsername = undefined;
+        }
+        await handleAddressCommand(env, message, command, rest.join(' '), botUsername);
+        return;
+    }
+
+    // Staff members (not admins) use the bot only in their private chat, and
+    // only for their own addresses.
+    if (message.chat.type === 'private' && !isAdmin(env, message.from?.id)) {
+        if (!(await isStaff(env, message.from?.id))) {
+            logTelegram('message.unauthorized_user', { chatId: message.chat.id, messageId: message.message_id });
+            return;
+        }
+        if (command && (await handleAddressCommand(env, message, command, rest.join(' ')))) {
+            logTelegram('command.address', { command, chatId: message.chat.id, role: 'staff' });
+            return;
+        }
+        if (command) {
+            await sendStaffHelp(env, message);
+        }
+        return;
+    }
+
     // Strangers get no response at all: commands, the Mini App card and the
     // reply-to-email flow are for the chats the owner configured.
     if (!isAllowedChat(env, message.chat)) {
@@ -183,16 +238,12 @@ async function telegramCommandHandler(message: Telegram.Message, env: Environmen
         await handleReplyEmailCommand(message, env);
         return;
     }
-    const text = message.text || '';
-    if (!text.startsWith('/')) {
+    if (!command) {
         // Plain chat text is not a command; stay quiet instead of answering
         // every message with the Mini App card.
         logTelegram('message.ignored', { chatId: message.chat.id, messageId: message.message_id });
         return;
     }
-    // In groups Telegram appends the bot name: `/new@teamrelaymail_bot label`.
-    const [head, ...rest] = text.split(' ');
-    const command = head.substring(1).split('@')[0].toLowerCase();
     if (await handleAddressCommand(env, message, command, rest.join(' '))) {
         logTelegram('command.address', { command, chatId: message.chat.id, messageId: message.message_id });
         return;
@@ -230,17 +281,38 @@ async function telegramCallbackHandler(callback: Telegram.CallbackQuery, env: En
     // keyboard keeps working after the chat is removed from TELEGRAM_ID, so the
     // allowlist has to be re-checked here exactly like the command path does.
     const chat = callback.message?.chat;
-    if (!chat || !isAllowedChat(env, chat)) {
+    if (!chat) {
         logTelegram('callback.unauthorized_chat', { chatId, messageId, callbackId });
         return;
+    }
+    // Staff members may only open mail sent to their own addresses, checked per
+    // email so a crafted callback cannot reach someone else's message.
+    let staffOnly = false;
+    if (!isAllowedChat(env, chat)) {
+        const userId = callback.from?.id;
+        const [action, target] = data.split(/:(.*)/) as [string, string];
+        let allowed = false;
+        if (chat.type === 'private' && `${userId}` === `${chatId}` && (await isStaff(env, userId))) {
+            if (action === 'delete') {
+                allowed = true;
+            } else if (target) {
+                const mail = await dao.getEmail(target);
+                allowed = !!mail && (await userOwnsMail(env, userId, mail.recipient));
+            }
+        }
+        if (!allowed) {
+            logTelegram('callback.unauthorized_chat', { chatId, messageId, callbackId });
+            return;
+        }
+        staffOnly = true;
     }
 
     logTelegram('callback.received', { data, callbackId, chatId, messageId });
     const settings = await loadSettings(env);
     // Editing back to the list view re-renders the keyboard, so it needs the
     // same chat type the initial notification used to keep the Open button out
-    // of group chats.
-    const chatType = callback.message?.chat?.type;
+    // of group chats — and out of staff chats, where the Mini App is admin-only.
+    const chatType = staffOnly ? 'group' : callback.message?.chat?.type;
     const renderHandlerBuilder = (render: EmailRender): ((arg: string) => Promise<void>) => {
         return async (arg: string): Promise<void> => {
             const record = await dao.getEmail(arg);
@@ -275,7 +347,7 @@ async function telegramCallbackHandler(callback: Telegram.CallbackQuery, env: En
     };
     // Gate the action, not just the button: a Debug button rendered while DEBUG
     // was on must stop working once the variable is turned off.
-    if (env.DEBUG === 'true') {
+    if (env.DEBUG === 'true' && !staffOnly) {
         handlers.d = renderHandlerBuilder(renderEmailDebugMode);
     }
 
