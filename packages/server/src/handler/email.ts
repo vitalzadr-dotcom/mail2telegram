@@ -267,8 +267,75 @@ async function notifyTelegram(mail: EmailRecord, env: Environment, dao: Dao): Pr
         await Promise.all(
             notifications.map(({ chatId, messageId }) => dao.saveTelegramMessage(messageId, chatId, mail.id)),
         );
+        await sendAttachmentsToTelegram(mail, env, dao, notifications);
     } catch (e) {
         console.error('[email] telegram.notify.failed', mail.id, (e as Error).message);
+    }
+}
+
+/** Telegram rejects bot uploads above 50 MB; photos above 10 MB must go as documents. */
+const TELEGRAM_DOCUMENT_LIMIT = 50 * 1024 * 1024;
+const TELEGRAM_PHOTO_LIMIT = 10 * 1024 * 1024;
+const MAX_ATTACHMENTS_PER_MAIL = 10;
+const PHOTO_TYPES = new Set(['image/jpeg', 'image/jpg', 'image/png', 'image/webp']);
+
+/**
+ * Sends the stored attachments as files under each notification, so they can
+ * be opened in any chat — group notifications have no Mini App button.
+ */
+async function sendAttachmentsToTelegram(
+    mail: EmailRecord,
+    env: Environment,
+    dao: Dao,
+    notifications: TelegramNotification[],
+): Promise<void> {
+    if (!env.BUCKET || notifications.length === 0) {
+        return;
+    }
+    const attachments = (await dao.getAttachments(mail.id)).slice(0, MAX_ATTACHMENTS_PER_MAIL);
+    if (attachments.length === 0) {
+        return;
+    }
+    const api = createTelegramBotAPI(env.TELEGRAM_TOKEN);
+    for (const attachment of attachments) {
+        if (attachment.size > TELEGRAM_DOCUMENT_LIMIT) {
+            console.error('[email] attachment.telegram.too_large', attachment.filename, attachment.size);
+            continue;
+        }
+        const object = await env.BUCKET.get(attachment.r2_key);
+        if (!object) {
+            console.error('[email] attachment.telegram.missing', attachment.r2_key);
+            continue;
+        }
+        const bytes = await object.arrayBuffer();
+        const asPhoto = PHOTO_TYPES.has(attachment.mimetype.toLowerCase()) && attachment.size <= TELEGRAM_PHOTO_LIMIT;
+        for (const { chatId, messageId } of notifications) {
+            const file = new File([bytes], attachment.filename || 'attachment', { type: attachment.mimetype });
+            const common = {
+                chat_id: chatId,
+                reply_parameters: { message_id: messageId, allow_sending_without_reply: true },
+            };
+            try {
+                let response = asPhoto
+                    ? await api.sendPhoto({ ...common, photo: file } as any)
+                    : await api.sendDocument({ ...common, document: file } as any);
+                if (!response.ok && asPhoto) {
+                    // Telegram refuses some images as photos (odd dimensions,
+                    // CMYK); a document upload always works.
+                    response = await api.sendDocument({ ...common, document: file } as any);
+                }
+                if (!response.ok) {
+                    console.error(
+                        '[email] attachment.telegram.failed',
+                        attachment.filename,
+                        response.status,
+                        (await response.text()).substring(0, 300),
+                    );
+                }
+            } catch (e) {
+                console.error('[email] attachment.telegram.error', attachment.filename, (e as Error).message);
+            }
+        }
     }
 }
 
