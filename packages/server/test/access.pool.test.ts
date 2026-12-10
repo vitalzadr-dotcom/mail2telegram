@@ -7,6 +7,7 @@ import { sendMailToTelegram } from '../src/handler/email';
 import { telegramWebhookHandler } from '../src/telegram';
 import { domainRecipients } from '../src/telegram/addresses';
 import { adminIds, isAdmin } from '../src/telegram/roles';
+import { parseQuery, searchEmails } from '../src/telegram/search';
 import { resetStorage, testEnv } from './helpers';
 
 const db = (env as unknown as { DB: Environment['DB'] }).DB;
@@ -245,5 +246,75 @@ describe('notification buttons for staff', () => {
         await telegramWebhookHandler(callbackUpdate(Number(STAFF), 'p:foreign'), configuration());
 
         expect(calls.some(call => call.method === 'editMessageText')).toBe(false);
+    });
+});
+
+describe('search scope', () => {
+    async function seedMail(id: string, to: string, from: string, subject: string, text: string): Promise<void> {
+        await new Dao(db).insertEmail(
+            {
+                messageId: `${id}@test`,
+                from,
+                fromName: null,
+                to,
+                cc: null,
+                bcc: null,
+                subject,
+                text,
+                html: null,
+                inReplyTo: null,
+                references: [],
+                date: new Date().toISOString(),
+                rawHeaders: null,
+                attachments: [],
+            },
+            { id, folder: 'inbox', size: 10 },
+        );
+    }
+
+    beforeEach(async () => {
+        await seedAddress('mine@team.test', STAFF);
+        await seedAddress('theirs@team.test', ADMIN);
+        await seedMail('s1', 'mine@team.test', 'noreply@google.com', 'Google code', 'code 1111');
+        await seedMail('s2', 'theirs@team.test', 'noreply@google.com', 'Google code', 'code 2222');
+        await seedMail('s3', 'mine@team.test', 'shop@100%_sale.com', 'Promo', 'discount');
+    });
+
+    it('limits staff to mail sent to their own addresses', async () => {
+        const rows = await searchEmails(configuration(), 'any', 'google', { admin: false, ownerId: STAFF });
+        expect(rows.map(row => row.id)).toEqual(['s1']);
+    });
+
+    it('lets the admin search everything', async () => {
+        const rows = await searchEmails(configuration(), 'any', 'google', { admin: true });
+        expect(rows.map(row => row.id).toSorted()).toEqual(['s1', 's2']);
+    });
+
+    it('searches by sender, recipient and body separately', async () => {
+        const e = configuration();
+        expect((await searchEmails(e, 'from', 'google', { admin: true })).length).toBe(2);
+        expect((await searchEmails(e, 'to', 'theirs', { admin: true })).map(row => row.id)).toEqual(['s2']);
+        expect((await searchEmails(e, 'text', '2222', { admin: true })).map(row => row.id)).toEqual(['s2']);
+        expect(await searchEmails(e, 'to', 'theirs', { admin: false, ownerId: STAFF })).toEqual([]);
+    });
+
+    it('treats % and _ in the query literally', async () => {
+        const e = configuration();
+        expect((await searchEmails(e, 'from', '100%_sale', { admin: true })).map(row => row.id)).toEqual(['s3']);
+        expect(await searchEmails(e, 'from', '%', { admin: false, ownerId: '999' })).toEqual([]);
+    });
+
+    it('parses field prefixes', () => {
+        expect(parseQuery('from: Google')).toEqual({ field: 'from', term: 'Google' });
+        expect(parseQuery('TO:abc')).toEqual({ field: 'to', term: 'abc' });
+        expect(parseQuery('plain words')).toEqual({ field: 'any', term: 'plain words' });
+    });
+
+    it('refuses to open someone else’s search result', async () => {
+        await telegramWebhookHandler(callbackUpdate(Number(STAFF), 'o:s2'), configuration());
+        expect(calls.some(call => call.method === 'sendMessage')).toBe(false);
+
+        await telegramWebhookHandler(callbackUpdate(Number(STAFF), 'o:s1'), configuration());
+        expect(calls.some(call => call.method === 'sendMessage')).toBe(true);
     });
 });

@@ -16,6 +16,10 @@ export const telegramCommands = [
         description: 'Увімкнути адресу знову: /on адреса',
     },
     {
+        command: 'find',
+        description: 'Пошук листів: /find текст (from:, to:, text:)',
+    },
+    {
         command: 'start',
         description: 'Open the mail Mini App',
     },

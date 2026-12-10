@@ -27,6 +27,7 @@ async function sendStaffHelp(env: Environment, message: Telegram.Message): Promi
             '<code>/list</code> — ваші адреси',
             '<code>/off адреса</code> — вимкнути адресу',
             '<code>/on адреса</code> — увімкнути знову',
+            '<code>/find текст</code> — пошук у ваших листах (також <code>from:</code>, <code>to:</code>, <code>text:</code>)',
         ].join('\n'),
     } as Telegram.SendMessageParams);
 }
@@ -339,7 +340,21 @@ async function telegramCallbackHandler(callback: Telegram.CallbackQuery, env: En
         await logTelegramResponse('deleteMessage', response);
     };
 
+    // Opens a search result as a new message, so the result list stays in place.
+    const openAsNewMessage = async (arg: string): Promise<void> => {
+        const record = await dao.getEmail(arg);
+        if (!record) {
+            throw new Error('Error: Email not found or expired.');
+        }
+        const value = await hydrateEmail(record, BUCKET);
+        const req = await renderEmailListMode(value, env, settings, { chatType });
+        const response = await api.sendMessage({ chat_id: chatId, ...req });
+        await logTelegramResponse('sendMessage', response);
+        await api.answerCallbackQuery({ callback_query_id: callbackId });
+    };
+
     const handlers: { [key: string]: (arg: string) => Promise<void> } = {
+        o: openAsNewMessage,
         p: renderHandlerBuilder(renderEmailPreviewMode),
         l: renderHandlerBuilder(renderEmailListMode),
         s: renderHandlerBuilder(renderEmailSummaryMode),

@@ -2,6 +2,7 @@ import type * as Telegram from 'telegram-bot-api-types';
 import type { Environment } from '../types';
 import { createTelegramBotAPI } from './api';
 import { isAdmin, isStaff, isStaffGroup } from './roles';
+import { handleFindCommand } from './search';
 
 /**
  * Address generator commands: /new, /list, /off, /on.
@@ -16,7 +17,7 @@ import { isAdmin, isStaff, isStaffGroup } from './roles';
 const ALPHABET = 'abcdefghjkmnpqrstuvwxyz23456789';
 const LOCAL_PART_LENGTH = 10;
 const LIST_LIMIT = 30;
-const ADDRESS_COMMANDS = new Set(['new', 'list', 'off', 'on']);
+const ADDRESS_COMMANDS = new Set(['new', 'list', 'off', 'on', 'find']);
 
 interface GeneratedAddressRow {
     address: string;
@@ -196,7 +197,7 @@ export async function handleAddressCommand(
             await reply(
                 env,
                 message,
-                `Адреси видаються лише в особистому чаті, щоб їх не бачили інші. Напишіть боту${link} в особисті: /start, потім /new.`,
+                `Адреси та пошук листів доступні лише в особистому чаті, щоб їх не бачили інші. Напишіть боту${link} в особисті: /start, потім /new.`,
             );
         }
         return true;
@@ -215,6 +216,8 @@ export async function handleAddressCommand(
             await handleNew(env, message, args);
         } else if (command === 'list') {
             await handleList(env, message, admin);
+        } else if (command === 'find') {
+            await handleFindCommand(env, message, args, admin);
         } else {
             await handleToggle(env, message, args, command === 'off', admin);
         }
