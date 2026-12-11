@@ -2,6 +2,7 @@ import type * as Telegram from 'telegram-bot-api-types';
 import type { Environment } from '../types';
 import { createTelegramBotAPI } from './api';
 import { isAdmin, isStaff, isStaffGroup } from './roles';
+import { BUTTONS, sendLabelPrompt } from './menu';
 import { handleFindCommand } from './search';
 
 /**
@@ -42,17 +43,6 @@ export function mailDomain(env: Environment): string {
     return (env.MAIL_DOMAIN || '').trim().toLowerCase();
 }
 
-function authorName(message: Telegram.Message): string {
-    const from = message.from;
-    if (!from) {
-        return 'unknown';
-    }
-    if (from.username) {
-        return `@${from.username}`;
-    }
-    return [from.first_name, from.last_name].filter(Boolean).join(' ') || `${from.id}`;
-}
-
 async function reply(env: Environment, message: Telegram.Message, html: string): Promise<void> {
     await createTelegramBotAPI(env.TELEGRAM_TOKEN).sendMessage({
         chat_id: message.chat.id,
@@ -73,11 +63,38 @@ function normaliseAddress(input: string, domain: string): string | null {
     return full.endsWith(`@${domain}`) ? full : null;
 }
 
-async function handleNew(env: Environment, message: Telegram.Message, args: string): Promise<void> {
+function authorFromUser(from: Telegram.User | undefined): string {
+    if (!from) {
+        return 'unknown';
+    }
+    if (from.username) {
+        return `@${from.username}`;
+    }
+    return [from.first_name, from.last_name].filter(Boolean).join(' ') || `${from.id}`;
+}
+
+/** Inline buttons under a single address: label it, and switch it off or on. */
+function addressButtons(address: string, disabled: boolean): Telegram.InlineKeyboardMarkup {
+    return {
+        inline_keyboard: [
+            [
+                { text: '🏷 Мітка', callback_data: `a:l:${address}` },
+                disabled
+                    ? { text: '✅ Увімкнути', callback_data: `a:t:${address}` }
+                    : { text: '⛔️ Вимкнути', callback_data: `a:t:${address}` },
+            ],
+        ],
+    };
+}
+
+/** Inserts a random address owned by `owner`; returns it, or '' after repeated collisions. */
+async function createAddress(
+    env: Environment,
+    owner: Telegram.User | undefined,
+    chatId: number | string,
+    label: string | null,
+): Promise<string> {
     const domain = mailDomain(env);
-    const label = args.trim().slice(0, 100) || null;
-    const ownerId = `${message.from?.id ?? ''}`;
-    let address = '';
     // A collision on a 10-character random local part is practically impossible,
     // but retrying keeps the PRIMARY KEY from ever surfacing as an error.
     for (let attempt = 0; attempt < 5; attempt += 1) {
@@ -86,27 +103,52 @@ async function handleNew(env: Environment, message: Telegram.Message, args: stri
             `INSERT OR IGNORE INTO generated_addresses (address, label, created_by, owner_id, chat_id, disabled, created_at)
              VALUES (?, ?, ?, ?, ?, 0, ?)`,
         )
-            .bind(candidate, label, authorName(message), ownerId, `${message.chat.id}`, new Date().toISOString())
+            .bind(candidate, label, authorFromUser(owner), `${owner?.id ?? ''}`, `${chatId}`, new Date().toISOString())
             .run();
         if (result.meta.changes > 0) {
-            address = candidate;
-            break;
+            return candidate;
         }
     }
-    if (!address) {
-        await reply(env, message, 'Не вдалося згенерувати адресу, спробуйте ще раз.');
-        return;
-    }
-    const labelLine = label ? `\nМітка: ${escapeHtml(label)}` : '';
-    await reply(
-        env,
-        message,
-        `📮 Нова адреса:\n<code>${address}</code>${labelLine}\n\nНатисніть на адресу, щоб скопіювати. Листи на неї приходитимуть сюди.`,
-    );
+    return '';
 }
 
-async function handleList(env: Environment, message: Telegram.Message, admin: boolean): Promise<void> {
-    const ownerId = `${message.from?.id ?? ''}`;
+function newAddressText(address: string, label: string | null): string {
+    const labelLine = label ? `\nМітка: ${escapeHtml(label)}` : '';
+    return `📮 Нова адреса:\n<code>${address}</code>${labelLine}\n\nНатисніть на адресу, щоб скопіювати. Листи на неї приходитимуть сюди.`;
+}
+
+async function sendNewAddress(
+    env: Environment,
+    owner: Telegram.User | undefined,
+    chatId: number | string,
+    label: string | null,
+    replyTo?: number,
+): Promise<void> {
+    const api = createTelegramBotAPI(env.TELEGRAM_TOKEN);
+    const address = await createAddress(env, owner, chatId, label);
+    await api.sendMessage({
+        chat_id: chatId,
+        parse_mode: 'HTML',
+        text: address ? newAddressText(address, label) : 'Не вдалося згенерувати адресу, спробуйте ще раз.',
+        ...(address ? { reply_markup: addressButtons(address, false) } : {}),
+        ...(replyTo ? { reply_parameters: { message_id: replyTo, allow_sending_without_reply: true } } : {}),
+    } as Telegram.SendMessageParams);
+}
+
+async function handleNew(env: Environment, message: Telegram.Message, args: string): Promise<void> {
+    const label = args.trim().slice(0, 100) || null;
+    await sendNewAddress(env, message.from, message.chat.id, label, message.message_id);
+}
+
+const LIST_TITLE_ADMIN = 'Усі адреси';
+const LIST_TITLE_STAFF = 'Ваші адреси';
+
+/** The address list as text plus one toggle button per address. */
+async function renderList(
+    env: Environment,
+    userId: number | string | undefined,
+    admin: boolean,
+): Promise<{ text: string; reply_markup: Telegram.InlineKeyboardMarkup }> {
     const statement = admin
         ? env.DB.prepare(
               `SELECT address, label, created_by, owner_id, disabled, created_at
@@ -115,11 +157,14 @@ async function handleList(env: Environment, message: Telegram.Message, admin: bo
         : env.DB.prepare(
               `SELECT address, label, created_by, owner_id, disabled, created_at
                FROM generated_addresses WHERE owner_id = ? ORDER BY created_at DESC LIMIT ?`,
-          ).bind(ownerId, LIST_LIMIT);
+          ).bind(`${userId ?? ''}`, LIST_LIMIT);
     const { results } = await statement.all<GeneratedAddressRow>();
+    const newButton = [{ text: BUTTONS.new, callback_data: 'a:new' }];
     if (!results || results.length === 0) {
-        await reply(env, message, 'Адрес ще немає. Створіть першу: <code>/new мітка</code>');
-        return;
+        return {
+            text: 'Адрес ще немає. Створіть першу кнопкою нижче.',
+            reply_markup: { inline_keyboard: [newButton] },
+        };
     }
     const lines = results.map(row => {
         const state = row.disabled ? '⛔️' : '✅';
@@ -130,8 +175,60 @@ async function handleList(env: Environment, message: Telegram.Message, admin: bo
         const date = row.created_at.slice(0, 10);
         return `${state} <code>${row.address}</code>${label}\n      ${date}${author}`;
     });
-    const title = admin ? `Усі адреси (останні ${LIST_LIMIT}):` : `Ваші адреси (останні ${LIST_LIMIT}):`;
-    await reply(env, message, `${title}\n\n${lines.join('\n')}`);
+    const rows = results.map(row => {
+        const localPart = row.address.split('@')[0];
+        const label = row.label ? ` · ${row.label.slice(0, 20)}` : '';
+        return [
+            {
+                text: `${row.disabled ? '⛔️' : '✅'} ${localPart}${label}`,
+                callback_data: `a:t:${row.address}`,
+            },
+        ];
+    });
+    const title = admin ? LIST_TITLE_ADMIN : LIST_TITLE_STAFF;
+    return {
+        text: `${title} (останні ${LIST_LIMIT}):\n\n${lines.join('\n')}\n\nНатисніть на адресу нижче, щоб вимкнути або увімкнути її.`,
+        reply_markup: { inline_keyboard: [...rows, newButton] },
+    };
+}
+
+async function handleList(env: Environment, message: Telegram.Message, admin: boolean): Promise<void> {
+    const list = await renderList(env, message.from?.id, admin);
+    await createTelegramBotAPI(env.TELEGRAM_TOKEN).sendMessage({
+        chat_id: message.chat.id,
+        parse_mode: 'HTML',
+        link_preview_options: { is_disabled: true },
+        ...list,
+    } as Telegram.SendMessageParams);
+}
+
+/**
+ * Sets `disabled` for an address the user may manage (any for admins, their own
+ * for staff); the WHERE clause enforces ownership, so someone else's address
+ * behaves exactly like a missing one. Returns the new state, or null.
+ */
+async function setDisabled(
+    env: Environment,
+    address: string,
+    disabled: boolean | 'toggle',
+    userId: number | string | undefined,
+    admin: boolean,
+): Promise<boolean | null> {
+    const value = disabled === 'toggle' ? 'CASE disabled WHEN 1 THEN 0 ELSE 1 END' : disabled ? '1' : '0';
+    const result = admin
+        ? await env.DB.prepare(`UPDATE generated_addresses SET disabled = ${value} WHERE address = ?`)
+              .bind(address)
+              .run()
+        : await env.DB.prepare(`UPDATE generated_addresses SET disabled = ${value} WHERE address = ? AND owner_id = ?`)
+              .bind(address, `${userId ?? ''}`)
+              .run();
+    if (result.meta.changes === 0) {
+        return null;
+    }
+    const row = await env.DB.prepare(`SELECT disabled FROM generated_addresses WHERE address = ?`)
+        .bind(address)
+        .first<{ disabled: number }>();
+    return row?.disabled === 1;
 }
 
 async function handleToggle(
@@ -147,27 +244,123 @@ async function handleToggle(
         await reply(env, message, `Вкажіть адресу: <code>${command} адреса@${mailDomain(env)}</code>`);
         return;
     }
-    const ownerId = `${message.from?.id ?? ''}`;
-    // Staff can only touch their own addresses; the WHERE clause enforces it, so
-    // someone else's address looks exactly like a missing one.
-    const result = admin
-        ? await env.DB.prepare(`UPDATE generated_addresses SET disabled = ? WHERE address = ?`)
-              .bind(disable ? 1 : 0, address)
-              .run()
-        : await env.DB.prepare(`UPDATE generated_addresses SET disabled = ? WHERE address = ? AND owner_id = ?`)
-              .bind(disable ? 1 : 0, address, ownerId)
-              .run();
-    if (result.meta.changes === 0) {
+    const state = await setDisabled(env, address, disable, message.from?.id, admin);
+    if (state === null) {
         await reply(env, message, `Адреси <code>${escapeHtml(address)}</code> немає серед ваших.`);
         return;
     }
     await reply(
         env,
         message,
-        disable
+        state
             ? `⛔️ <code>${address}</code> вимкнено: листи на неї відхилятимуться.`
             : `✅ <code>${address}</code> знову приймає листи.`,
     );
+}
+
+/** Answer to the label prompt: `reply_to_message` names the address. */
+export async function handleLabelReply(env: Environment, message: Telegram.Message, admin: boolean): Promise<void> {
+    const domain = mailDomain(env);
+    const address = domainRecipients(env, message.reply_to_message?.text || '')[0];
+    const label = (message.text || '').trim().slice(0, 100);
+    if (!address || !domain) {
+        await reply(env, message, 'Не вдалося визначити адресу. Натисніть «🏷 Мітка» під адресою ще раз.');
+        return;
+    }
+    if (!label) {
+        await reply(env, message, 'Мітка порожня. Напишіть текст у відповідь на запит.');
+        return;
+    }
+    const result = admin
+        ? await env.DB.prepare(`UPDATE generated_addresses SET label = ? WHERE address = ?`).bind(label, address).run()
+        : await env.DB.prepare(`UPDATE generated_addresses SET label = ? WHERE address = ? AND owner_id = ?`)
+              .bind(label, address, `${message.from?.id ?? ''}`)
+              .run();
+    if (result.meta.changes === 0) {
+        await reply(env, message, `Адреси <code>${escapeHtml(address)}</code> немає серед ваших.`);
+        return;
+    }
+    await reply(env, message, `🏷 <code>${address}</code> — ${escapeHtml(label)}`);
+}
+
+/**
+ * Inline buttons on address messages (`a:` callbacks). Private chats only, for
+ * admins and staff; ownership is enforced in SQL like the commands.
+ */
+export async function handleAddressCallback(env: Environment, callback: Telegram.CallbackQuery): Promise<void> {
+    const api = createTelegramBotAPI(env.TELEGRAM_TOKEN);
+    const data = callback.data || '';
+    const chat = callback.message?.chat;
+    const messageId = callback.message?.message_id;
+    const userId = callback.from?.id;
+    const answer = (text?: string) =>
+        api.answerCallbackQuery({ callback_query_id: callback.id, ...(text ? { text } : {}) });
+
+    if (!chat || chat.type !== 'private' || `${chat.id}` !== `${userId}`) {
+        return;
+    }
+    const admin = isAdmin(env, userId);
+    if (!admin && !(await isStaff(env, userId))) {
+        return;
+    }
+
+    if (data === 'a:new') {
+        await sendNewAddress(env, callback.from, chat.id, null);
+        await answer();
+        return;
+    }
+
+    const [, action, rawAddress] = /^a:([tl]):(.+)$/.exec(data) ?? [];
+    const address = normaliseAddress(rawAddress || '', mailDomain(env));
+    if (!action || !address) {
+        await answer();
+        return;
+    }
+
+    if (action === 'l') {
+        const owns = await env.DB.prepare(
+            admin
+                ? `SELECT 1 AS ok FROM generated_addresses WHERE address = ?`
+                : `SELECT 1 AS ok FROM generated_addresses WHERE address = ? AND owner_id = ?`,
+        )
+            .bind(...(admin ? [address] : [address, `${userId}`]))
+            .first<{ ok: number }>();
+        if (!owns) {
+            await answer('Адреси немає серед ваших');
+            return;
+        }
+        await sendLabelPrompt(env, chat.id, address);
+        await answer();
+        return;
+    }
+
+    const state = await setDisabled(env, address, 'toggle', userId, admin);
+    if (state === null) {
+        await answer('Адреси немає серед ваших');
+        return;
+    }
+    await answer(state ? '⛔️ Вимкнено' : '✅ Увімкнено');
+    if (!messageId) {
+        return;
+    }
+    // Refresh whichever message held the button: the list, or a single address card.
+    const text = (callback.message as Telegram.Message | undefined)?.text || '';
+    if (text.startsWith(LIST_TITLE_ADMIN) || text.startsWith(LIST_TITLE_STAFF)) {
+        const list = await renderList(env, userId, admin);
+        await api.editMessageText({
+            chat_id: chat.id,
+            message_id: messageId,
+            parse_mode: 'HTML',
+            link_preview_options: { is_disabled: true },
+            ...list,
+        } as Telegram.EditMessageTextParams);
+    } else {
+        await api.editMessageReplyMarkup({
+            chat_id: chat.id,
+            message_id: messageId,
+            reply_markup: addressButtons(address, state),
+        } as Telegram.EditMessageReplyMarkupParams);
+    }
 }
 
 export function isAddressCommand(command: string): boolean {

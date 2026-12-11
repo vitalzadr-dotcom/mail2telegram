@@ -1,6 +1,7 @@
 import type * as Telegram from 'telegram-bot-api-types';
 import type { Environment } from '../types';
 import { createTelegramBotAPI } from './api';
+import { sendSearchPrompt } from './menu';
 
 /**
  * /find — search mail by address, sender or content.
@@ -128,15 +129,8 @@ export async function handleFindCommand(
 
     const { field, term } = parseQuery(args);
     if (term.length < MIN_QUERY_LENGTH) {
-        await send(
-            [
-                'Пошук листів:',
-                '<code>/find google</code> — усюди',
-                '<code>/find from:noreply@site.com</code> — за відправником',
-                '<code>/find to:k3m9x2</code> — за вашою адресою',
-                '<code>/find text:код</code> — у темі та тексті',
-            ].join('\n'),
-        );
+        // Empty /find or the menu button: ask for the query as a reply.
+        await sendSearchPrompt(env, message.chat.id);
         return;
     }
     const scope = admin

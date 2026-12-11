@@ -11,26 +11,17 @@ import {
     renderEmailSummaryMode,
     replyToEmail,
 } from '../mail';
-import { handleAddressCommand, isAddressCommand, userOwnsMail } from './addresses';
+import {
+    handleAddressCallback,
+    handleAddressCommand,
+    handleLabelReply,
+    isAddressCommand,
+    userOwnsMail,
+} from './addresses';
 import { createTelegramBotAPI } from './api';
+import { promptKind, resolveButton, sendHelp } from './menu';
 import { isAdmin, isStaff } from './roles';
-
-/** Help card for team members: no Mini App, only their own addresses. */
-async function sendStaffHelp(env: Environment, message: Telegram.Message): Promise<void> {
-    await createTelegramBotAPI(env.TELEGRAM_TOKEN).sendMessage({
-        chat_id: message.chat.id,
-        parse_mode: 'HTML',
-        text: [
-            'Вітаю! Тут ви отримуватимете листи на свої адреси.',
-            '',
-            '<code>/new</code> — нова адреса (можна з міткою: <code>/new facebook</code>)',
-            '<code>/list</code> — ваші адреси',
-            '<code>/off адреса</code> — вимкнути адресу',
-            '<code>/on адреса</code> — увімкнути знову',
-            '<code>/find текст</code> — пошук у ваших листах (також <code>from:</code>, <code>to:</code>, <code>text:</code>)',
-        ].join('\n'),
-    } as Telegram.SendMessageParams);
-}
+import { handleFindCommand } from './search';
 
 type TelegramMessageHandler = (message: Telegram.Message) => Promise<Response>;
 
@@ -212,21 +203,44 @@ async function telegramCommandHandler(message: Telegram.Message, env: Environmen
         return;
     }
 
-    // Staff members (not admins) use the bot only in their private chat, and
-    // only for their own addresses.
-    if (message.chat.type === 'private' && !isAdmin(env, message.from?.id)) {
-        if (!(await isStaff(env, message.from?.id))) {
+    // Private chats: admins and staff get the button menu. Staff use the bot
+    // only here and only for their own addresses; admins fall through to the
+    // Mini App and reply-to-email flows below.
+    if (message.chat.type === 'private') {
+        const admin = isAdmin(env, message.from?.id);
+        if (!admin && !(await isStaff(env, message.from?.id))) {
             logTelegram('message.unauthorized_user', { chatId: message.chat.id, messageId: message.message_id });
             return;
         }
-        if (command && (await handleAddressCommand(env, message, command, rest.join(' ')))) {
-            logTelegram('command.address', { command, chatId: message.chat.id, role: 'staff' });
+        // Answers to the bot's own prompts (search query, label).
+        const prompt = promptKind(message);
+        if (prompt === 'search') {
+            await handleFindCommand(env, message, text, admin);
             return;
         }
-        if (command) {
-            await sendStaffHelp(env, message);
+        if (prompt === 'label') {
+            await handleLabelReply(env, message, admin);
+            return;
         }
-        return;
+        // Reply-keyboard buttons arrive as their label text.
+        const button = command ? '' : resolveButton(text);
+        const action = command || button;
+        const args = command ? rest.join(' ') : '';
+        if (action === 'help' || (action === 'start' && !admin)) {
+            await sendHelp(env, message.chat.id, admin);
+            return;
+        }
+        if (action && (await handleAddressCommand(env, message, action, args))) {
+            logTelegram('command.address', { command: action, chatId: message.chat.id, admin });
+            return;
+        }
+        if (!admin) {
+            // Anything else from a team member: show the menu again.
+            if (text || action) {
+                await sendHelp(env, message.chat.id, false);
+            }
+            return;
+        }
     }
 
     // Strangers get no response at all: commands, the Mini App card and the
@@ -256,6 +270,9 @@ async function telegramCommandHandler(message: Telegram.Message, env: Environmen
         logTelegram('command.fallback', { command, chatId: message.chat.id, messageId: message.message_id });
     }
     await handleStartCommand(env)(message);
+    if (message.chat.type === 'private') {
+        await sendHelp(env, message.chat.id, true);
+    }
 }
 
 async function telegramCallbackHandler(callback: Telegram.CallbackQuery, env: Environment): Promise<void> {
@@ -275,6 +292,12 @@ async function telegramCallbackHandler(callback: Telegram.CallbackQuery, env: En
             hasMessageId: !!messageId,
             callbackId,
         });
+        return;
+    }
+
+    // Address buttons (label, on/off, new) have their own owner checks.
+    if (data.startsWith('a:')) {
+        await handleAddressCallback(env, callback);
         return;
     }
 

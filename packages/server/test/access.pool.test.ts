@@ -249,29 +249,29 @@ describe('notification buttons for staff', () => {
     });
 });
 
-describe('search scope', () => {
-    async function seedMail(id: string, to: string, from: string, subject: string, text: string): Promise<void> {
-        await new Dao(db).insertEmail(
-            {
-                messageId: `${id}@test`,
-                from,
-                fromName: null,
-                to,
-                cc: null,
-                bcc: null,
-                subject,
-                text,
-                html: null,
-                inReplyTo: null,
-                references: [],
-                date: new Date().toISOString(),
-                rawHeaders: null,
-                attachments: [],
-            },
-            { id, folder: 'inbox', size: 10 },
-        );
-    }
+async function seedMail(id: string, to: string, from: string, subject: string, text: string): Promise<void> {
+    await new Dao(db).insertEmail(
+        {
+            messageId: `${id}@test`,
+            from,
+            fromName: null,
+            to,
+            cc: null,
+            bcc: null,
+            subject,
+            text,
+            html: null,
+            inReplyTo: null,
+            references: [],
+            date: new Date().toISOString(),
+            rawHeaders: null,
+            attachments: [],
+        },
+        { id, folder: 'inbox', size: 10 },
+    );
+}
 
+describe('search scope', () => {
     beforeEach(async () => {
         await seedAddress('mine@team.test', STAFF);
         await seedAddress('theirs@team.test', ADMIN);
@@ -316,5 +316,99 @@ describe('search scope', () => {
 
         await telegramWebhookHandler(callbackUpdate(Number(STAFF), 'o:s1'), configuration());
         expect(calls.some(call => call.method === 'sendMessage')).toBe(true);
+    });
+});
+
+function replyUpdate(userId: number, text: string, repliedText: string): Request {
+    return new Request('https://worker.test/telegram/test-token/webhook', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+            update_id: 3,
+            message: {
+                message_id: 6,
+                date: 0,
+                chat: { id: userId, type: 'private', first_name: 'User' },
+                from: { id: userId, is_bot: false, first_name: 'User' },
+                text,
+                reply_to_message: {
+                    message_id: 4,
+                    date: 0,
+                    chat: { id: userId, type: 'private', first_name: 'User' },
+                    from: { id: 1, is_bot: true, first_name: 'Bot' },
+                    text: repliedText,
+                },
+            },
+        } satisfies Telegram.Update),
+    });
+}
+
+describe('button menu', () => {
+    const privateChat = { id: Number(STAFF), type: 'private', first_name: 'User' } as const;
+
+    it('creates an address from the menu button', async () => {
+        await telegramWebhookHandler(messageUpdate(privateChat, Number(STAFF), '📮 Нова адреса'), configuration());
+        const row = await db.prepare('SELECT owner_id FROM generated_addresses').first<{ owner_id: string }>();
+        expect(row?.owner_id).toBe(STAFF);
+        const card = calls.find(call => call.method === 'sendMessage');
+        expect(JSON.stringify(card?.body.reply_markup)).toContain('a:t:');
+    });
+
+    it('shows the keyboard on /start for staff', async () => {
+        await telegramWebhookHandler(messageUpdate(privateChat, Number(STAFF), '/start'), configuration());
+        const help = calls.find(call => call.method === 'sendMessage');
+        expect(JSON.stringify(help?.body.reply_markup)).toContain('📋 Мої адреси');
+    });
+
+    it('asks for a query on the search button and runs it on reply', async () => {
+        await telegramWebhookHandler(messageUpdate(privateChat, Number(STAFF), '🔎 Пошук'), configuration());
+        const prompt = calls.find(call => call.method === 'sendMessage');
+        expect(String(prompt?.body.text)).toContain('Що шукаємо');
+        expect(JSON.stringify(prompt?.body.reply_markup)).toContain('force_reply');
+
+        calls = [];
+        await telegramWebhookHandler(replyUpdate(Number(STAFF), 'google', '🔎 Що шукаємо?'), configuration());
+        expect(String(calls.find(call => call.method === 'sendMessage')?.body.text)).toContain('google');
+    });
+
+    it('sets a label only on the user’s own address', async () => {
+        await seedAddress('mine@team.test', STAFF);
+        await seedAddress('admins@team.test', ADMIN);
+        await telegramWebhookHandler(
+            replyUpdate(Number(STAFF), 'facebook', '🏷 Мітка для mine@team.test\nНапишіть мітку'),
+            configuration(),
+        );
+        await telegramWebhookHandler(
+            replyUpdate(Number(STAFF), 'hijack', '🏷 Мітка для admins@team.test\nНапишіть мітку'),
+            configuration(),
+        );
+        const labels = await db
+            .prepare('SELECT address, label FROM generated_addresses ORDER BY address')
+            .all<{ address: string; label: string | null }>();
+        expect(labels.results).toEqual([
+            { address: 'admins@team.test', label: null },
+            { address: 'mine@team.test', label: 'facebook' },
+        ]);
+    });
+
+    it('toggles only the user’s own address from its button', async () => {
+        await seedAddress('mine@team.test', STAFF);
+        await seedAddress('admins@team.test', ADMIN);
+        await telegramWebhookHandler(callbackUpdate(Number(STAFF), 'a:t:mine@team.test'), configuration());
+        await telegramWebhookHandler(callbackUpdate(Number(STAFF), 'a:t:admins@team.test'), configuration());
+        const states = await db
+            .prepare('SELECT address, disabled FROM generated_addresses ORDER BY address')
+            .all<{ address: string; disabled: number }>();
+        expect(states.results).toEqual([
+            { address: 'admins@team.test', disabled: 0 },
+            { address: 'mine@team.test', disabled: 1 },
+        ]);
+    });
+
+    it('ignores address buttons from strangers', async () => {
+        await seedAddress('mine@team.test', STAFF);
+        await telegramWebhookHandler(callbackUpdate(777, 'a:t:mine@team.test'), configuration());
+        const row = await db.prepare('SELECT disabled FROM generated_addresses').first<{ disabled: number }>();
+        expect(row?.disabled).toBe(0);
     });
 });
